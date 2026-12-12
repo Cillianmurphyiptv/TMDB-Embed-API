@@ -1,4 +1,5 @@
-// TOKEN-AWARE PROVIDER: locally tested; not deployed. Set NETMIRROR_USER_TOKEN privately.
+// TOKEN-AWARE PROVIDER V2: explicit API base and safe upstream diagnostics.
+// Not deployed by this file. Preserve NETMIRROR_USER_TOKEN in Render.
 const { getDetails } = require('../utils/tmdb');
 
 const STREAM_CACHE_TTL = 25 * 60 * 1000;
@@ -64,14 +65,29 @@ function newTvHeaders(ott, extra = {}) {
         'X-Requested-With': 'NetmirrorNewTV v1.0',
         'Accept': 'application/json, text/plain, */*',
         'Ott': ott,
-        'User-Agent': nextUA(),
-        'Accept-Language': nextLang(),
-        'Usertoken': process.env.NETMIRROR_USER_TOKEN || '',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:124.0) Gecko/20100101 Firefox/124.0 /OS.GatuNewTV v1.0',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Referer': 'https://net52.cc',
         ...extra
     };
 }
 
+async function newTvJson(response) {
+    const url = new URL(response.url);
+    const text = await response.text();
+    if (!response.ok) throw new Error(`API ${url.host}${url.pathname}: HTTP ${response.status}`);
+    try { return JSON.parse(text); } catch {
+        throw new Error(`API ${url.host}${url.pathname}: non-JSON response (${response.headers.get('content-type') || 'unknown type'})`);
+    }
+}
+
 async function resolveNewTvApi() {
+    const configured = (process.env.NETMIRROR_NEWTV_API_BASE || '').trim().replace(/\/$/, '');
+    if (configured) {
+        const parsed = new URL(configured);
+        if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) throw new Error('Invalid NewTV API base');
+        return configured;
+    }
     if (resolvedApiUrl) return resolvedApiUrl;
     const custom = (process.env.NEWTV_DOMAINS || '')
         .split(',')
@@ -202,16 +218,16 @@ async function fetchPlatform(platform, title, type, season, episode) {
             `${api}/newtv/search.php?s=${encodeURIComponent(title)}`,
             { headers: newTvHeaders(config.ott), signal: AbortSignal.timeout(15000) }
         );
-        const searchData = await searchResponse.json();
+        const searchData = await newTvJson(searchResponse);
         const normal = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
         const first = (searchData.searchResult || []).find(item => normal(item.t) === normal(title));
         if (!first || !first.id) return [];
 
         const postResponse = await fetch(
             `${api}/newtv/post.php?id=${encodeURIComponent(first.id)}`,
-            { headers: newTvHeaders(config.ott, { Lastep: '' }), signal: AbortSignal.timeout(15000) }
+            { headers: newTvHeaders(config.ott, { Lastep: '', Usertoken: process.env.NETMIRROR_USER_TOKEN || '' }), signal: AbortSignal.timeout(15000) }
         );
-        const postData = await postResponse.json();
+        const postData = await newTvJson(postResponse);
 
         let targetId = first.id;
         if (type === 'series') {
@@ -227,9 +243,9 @@ async function fetchPlatform(platform, title, type, season, episode) {
 
         const playerResponse = await fetch(
             `${api}/newtv/player.php?id=${encodeURIComponent(targetId)}`,
-            { headers: newTvHeaders(config.ott, {}), signal: AbortSignal.timeout(15000) }
+            { headers: newTvHeaders(config.ott, { Usertoken: process.env.NETMIRROR_USER_TOKEN || '' }), signal: AbortSignal.timeout(15000) }
         );
-        const player = await playerResponse.json();
+        const player = await newTvJson(playerResponse);
         if (player.status && player.status !== 'ok') {
             console.log(`[NetMirror] ${platform}: non-ok player status; not advertising as playable`);
             return []; // e.g. otp: a link alone does not establish authorization or complete media.
