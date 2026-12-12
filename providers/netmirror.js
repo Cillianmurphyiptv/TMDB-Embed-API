@@ -1,7 +1,8 @@
+// TOKEN-AWARE PROVIDER: locally tested; not deployed. Set NETMIRROR_USER_TOKEN privately.
 const { getDetails } = require('../utils/tmdb');
 
 const STREAM_CACHE_TTL = 25 * 60 * 1000;
-const PLATFORM_ORDER = ['netflix', 'primevideo', 'hotstar', 'disney'];
+const PLATFORM_ORDER = ['netflix', 'primevideo', 'hotstar']; // disney shares hs; avoid a duplicate request
 
 const UA_POOL = [
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -65,6 +66,7 @@ function newTvHeaders(ott, extra = {}) {
         'Ott': ott,
         'User-Agent': nextUA(),
         'Accept-Language': nextLang(),
+        'Usertoken': process.env.NETMIRROR_USER_TOKEN || '',
         ...extra
     };
 }
@@ -157,37 +159,38 @@ function parseNumber(value) {
     return Number.isFinite(parsed) ? parsed : null;
 }
 
-async function getEpisodes(api, showId, postData, config) {
-    const result = [];
-    const selectedSeason = Array.isArray(postData.season) ? postData.season.findIndex((item) => item.selected) : -1;
-    const selectedSeasonId = selectedSeason >= 0 ? postData.season[selectedSeason].id : postData.nextPageSeason;
-    const add = (episode, seasonNumber) => {
-        result.push({
-            id: episode.id,
-            s: seasonNumber || parseNumber(episode.sNum),
-            ep: parseNumber(episode.ep) || parseNumber(episode.epNum)
-        });
+// Local review patch: request the desired season, not the API's selected season.
+async function getEpisodes(api, showId, postData, config, requestedSeason, requestedEpisode) {
+    const seasons = Array.isArray(postData.season) ? postData.season : [];
+    const seasonNumber = (item, index) => {
+        const match = String(item.s || item.name || '').match(/season\s*(\d+)/i);
+        return match ? Number(match[1]) : index + 1;
     };
-
-    for (const episode of postData.episodes || []) {
-        if (episode) add(episode, selectedSeason >= 0 ? selectedSeason + 1 : null);
-    }
-
-    if (postData.nextPageShow === 1 && selectedSeasonId) {
-        try {
+    const index = seasons.findIndex((item, n) => seasonNumber(item, n) === requestedSeason);
+    const selected = seasons.findIndex(item => item.selected);
+    if (index < 0) return [];
+    const seasonId = seasons[index].id;
+    const result = [];
+    const add = episode => {
+        if (!episode || !episode.id) return;
+        result.push({ id: episode.id, s: requestedSeason,
+            ep: parseNumber(episode.ep) || parseNumber(episode.epNum) });
+    };
+    let data = index === selected ? postData : null;
+    // Bound pagination; do not fetch unrelated seasons or four platforms' media.
+    for (let page = 1; page <= 4; page++) {
+        if (page !== 1 || !data) {
             const response = await fetch(
-                `${api}/newtv/episodes.php?id=${encodeURIComponent(selectedSeasonId)}&page=2`,
-                { headers: newTvHeaders(config.ott), signal: AbortSignal.timeout(15000) }
+                `${api}/newtv/episodes.php?id=${encodeURIComponent(seasonId)}&page=${page}`,
+                { headers: newTvHeaders(config.ott), signal: AbortSignal.timeout(10000) }
             );
-            const data = await response.json();
-            for (const episode of data.episodes || []) {
-                if (episode) add(episode, selectedSeason >= 0 ? selectedSeason + 1 : null);
-            }
-        } catch {
-            // The first page is still useful when pagination is unavailable.
+            if (!response.ok) break;
+            data = await response.json();
         }
+        for (const episode of data.episodes || []) add(episode);
+        if (result.some(item => item.ep === requestedEpisode)) break;
+        if (Number(data.nextPageShow) !== 1) break;
     }
-
     return result;
 }
 
@@ -200,18 +203,19 @@ async function fetchPlatform(platform, title, type, season, episode) {
             { headers: newTvHeaders(config.ott), signal: AbortSignal.timeout(15000) }
         );
         const searchData = await searchResponse.json();
-        const first = (searchData.searchResult || [])[0];
+        const normal = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+        const first = (searchData.searchResult || []).find(item => normal(item.t) === normal(title));
         if (!first || !first.id) return [];
 
         const postResponse = await fetch(
             `${api}/newtv/post.php?id=${encodeURIComponent(first.id)}`,
-            { headers: newTvHeaders(config.ott, { Lastep: '', Usertoken: '' }), signal: AbortSignal.timeout(15000) }
+            { headers: newTvHeaders(config.ott, { Lastep: '' }), signal: AbortSignal.timeout(15000) }
         );
         const postData = await postResponse.json();
 
         let targetId = first.id;
         if (type === 'series') {
-            const episodes = await getEpisodes(api, first.id, postData, config);
+            const episodes = await getEpisodes(api, first.id, postData, config, season, episode);
             const target = episodes.find((item) => item.s === season && item.ep === episode);
             if (!target) return [];
             targetId = target.id;
@@ -223,11 +227,12 @@ async function fetchPlatform(platform, title, type, season, episode) {
 
         const playerResponse = await fetch(
             `${api}/newtv/player.php?id=${encodeURIComponent(targetId)}`,
-            { headers: newTvHeaders(config.ott, { Usertoken: '' }), signal: AbortSignal.timeout(15000) }
+            { headers: newTvHeaders(config.ott, {}), signal: AbortSignal.timeout(15000) }
         );
         const player = await playerResponse.json();
         if (player.status && player.status !== 'ok') {
-            console.log(`[NetMirror] ${platform} player status: ${player.status} — accepting if link present`);
+            console.log(`[NetMirror] ${platform}: non-ok player status; not advertising as playable`);
+            return []; // e.g. otp: a link alone does not establish authorization or complete media.
         }
         if (!player.video_link) return [];
         return [{
@@ -280,14 +285,15 @@ async function getNetmirrorStreams(tmdbId, mediaType = 'movie', seasonNum = null
         if (running) return running;
 
         const request = (async () => {
-            const direct = await fetchNetflix(tmdbId, type, title, season, episode);
+            // Legacy embed path is not used: it ignores current playback authorization.
+            const direct = [];
             const fallback = await Promise.all(
                 PLATFORM_ORDER
                     .filter((platform) => platform !== 'netflix' || direct.length === 0)
                     .map((platform) => fetchPlatform(platform, title, type, season, episode))
             );
             const streams = hdOnly([...direct, ...fallback.flat()], true);
-            streamCache.set(key, { streams, expiresAt: Date.now() + STREAM_CACHE_TTL });
+            if (streams.length) streamCache.set(key, { streams, expiresAt: Date.now() + STREAM_CACHE_TTL });
             console.log(`[NetMirror] ${tmdbId} streams ready: ${streams.length}`);
             return streams;
         })().finally(() => inflight.delete(key));
